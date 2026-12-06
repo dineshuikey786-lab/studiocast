@@ -9,5 +9,7 @@ pynput>=1.7.6
 imageio-ffmpeg>=0.4.9
 Pillow>=10.0
 # AI features (optional: the app runs without them and explains what to install)
-faster-whisper>=1.0      # speech recognition: subtitles + filler-word Smart Cut (99 languages)
+# faster-whisper needs ctranslate2 + onnxruntime, which have no builds for Windows on ARM
+# or for Python 3.15+ yet; skip it there so the rest of the app still installs.
+faster-whisper>=1.0; python_version < "3.15" and (sys_platform != "win32" or platform_machine != "ARM64")  # subtitles + filler-word Smart Cut (99 languages)
 mediapipe>=0.10.14       # webcam background blur / replace
