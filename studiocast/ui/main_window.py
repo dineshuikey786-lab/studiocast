@@ -5,7 +5,7 @@ import shutil
 from pathlib import Path
 from typing import Optional
 
-from PySide6.QtCore import QTimer
+from PySide6.QtCore import QObject, QTimer, Signal
 from PySide6.QtWidgets import QMainWindow, QMessageBox, QStackedWidget
 
 from ..recorder.session import CameraSource, RecordingSession, SessionOptions
@@ -14,6 +14,12 @@ from .overlays import CameraBubble, ControlBar, Countdown
 from .record_page import RecordPage
 
 OUTPUT_ROOT = Path.home() / "Videos" / "StudioCast"
+
+
+class _HotkeyBridge(QObject):
+    """Moves hotkey callbacks from the listener thread onto the Qt thread."""
+    record = Signal()
+    pause = Signal()
 
 
 class MainWindow(QMainWindow):
@@ -41,6 +47,25 @@ class MainWindow(QMainWindow):
         self.controls: Optional[ControlBar] = None
         self.session: Optional[RecordingSession] = None
         self._countdown: Optional[Countdown] = None
+
+        # global hotkeys: Alt+Shift+R start/stop, Alt+Shift+P pause/resume
+        self._bridge = _HotkeyBridge()
+        self._bridge.record.connect(self.toggle_recording)
+        self._bridge.pause.connect(self.toggle_pause)
+        from ..recorder.inputs import GlobalHotkeys
+        self.hotkeys = GlobalHotkeys(self._bridge.record.emit, self._bridge.pause.emit)
+        self.hotkeys.start()
+
+    # ------------------------------------------------------------ hotkeys
+    def toggle_recording(self) -> None:
+        if self.session:
+            self.stop_recording()
+        elif self._countdown is None and self.stack.currentWidget() is self.record_page:
+            self.record_page._start()
+
+    def toggle_pause(self) -> None:
+        if self.session and self.controls:
+            self.controls.pause.toggle()
 
     # ------------------------------------------------------------ camera
     def set_camera(self, index: Optional[int]) -> None:
@@ -78,6 +103,7 @@ class MainWindow(QMainWindow):
             self.bubble.show()
         self._countdown = Countdown(seconds)
         self._countdown.finished.connect(self._begin)
+        self._countdown.finished.connect(lambda: setattr(self, "_countdown", None))
         QTimer.singleShot(300, self._countdown.start)  # let the window minimise first
 
     def _begin(self) -> None:
@@ -152,4 +178,5 @@ class MainWindow(QMainWindow):
             self.stop_recording()
         self.editor.shutdown()
         self._close_camera()
+        self.hotkeys.stop()
         super().closeEvent(e)

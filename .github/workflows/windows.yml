@@ -1,0 +1,45 @@
+name: Windows build
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  test-and-package:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt pytest uv zstandard
+
+      - name: Run tests on Windows
+        env:
+          QT_QPA_PLATFORM: offscreen
+        run: python -m pytest -q
+
+      - name: Build portable StudioCast
+        run: python packaging/build_portable.py --no-zip
+
+      - name: Smoke test the portable build
+        shell: pwsh
+        run: |
+          $py = "dist/StudioCast-Windows-x64/runtime/python.exe"
+          & $py -c "import PySide6.QtMultimedia, cv2, mss, sounddevice, soundcard, pynput, faster_whisper, mediapipe; print('imports ok')"
+          $env:QT_QPA_PLATFORM = "offscreen"
+          & $py -c "import sys; sys.path.insert(0, 'dist/StudioCast-Windows-x64/app'); from PySide6.QtWidgets import QApplication; app = QApplication([]); from studiocast.ui.main_window import MainWindow; w = MainWindow(); w.show(); app.processEvents(); w.close(); print('window ok')"
+
+      - name: Upload portable app
+        uses: actions/upload-artifact@v4
+        with:
+          name: StudioCast-Windows-x64
+          path: dist/StudioCast-Windows-x64

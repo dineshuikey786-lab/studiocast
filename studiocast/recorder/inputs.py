@@ -50,6 +50,9 @@ def key_label(key) -> Optional[str]:
     return None
 
 
+APP_HOTKEY_LABELS = {"Alt+Shift+R", "Shift+Alt+R", "Alt+Shift+P", "Shift+Alt+P"}
+
+
 class ShortcutTracker:
     """Pure logic (testable without a keyboard): feed press/release events with timestamps."""
 
@@ -71,6 +74,8 @@ class ShortcutTracker:
         is_fkey = label.startswith("F") and label[1:].isdigit()
         if strong or is_fkey or (mods == ["Shift"] and label in ("Tab", "Enter", "Del")):
             combo = "+".join(mods + [label])
+            if combo in APP_HOTKEY_LABELS:  # StudioCast's own start/stop/pause keys
+                return
             if not self.shortcuts or self.shortcuts[-1][1] != combo or t - self.shortcuts[-1][0] > 0.25:
                 self.shortcuts.append((round(t, 3), combo))
         else:
@@ -155,3 +160,36 @@ class InputRecorder:
 
     def result(self) -> dict:
         return {"shortcuts": self.tracker.shortcuts, "typing": self.tracker.typing}
+
+
+# ---------------------------------------------------------------- global hotkeys
+HOTKEYS = {"record": "<alt>+<shift>+r", "pause": "<alt>+<shift>+p"}
+
+
+class GlobalHotkeys:
+    """System-wide hotkeys (work while another app has focus). Callbacks run on a listener thread."""
+
+    def __init__(self, on_record, on_pause):
+        self._listener = None
+        try:
+            from pynput import keyboard
+            self._listener = keyboard.GlobalHotKeys({HOTKEYS["record"]: on_record, HOTKEYS["pause"]: on_pause})
+            self._listener.daemon = True
+        except Exception as e:  # no pynput / no display server
+            print(f"[hotkeys] disabled: {e}")
+
+    @property
+    def available(self) -> bool:
+        return self._listener is not None
+
+    def start(self) -> None:
+        if self._listener:
+            try:
+                self._listener.start()
+            except Exception as e:
+                print(f"[hotkeys] disabled: {e}")
+                self._listener = None
+
+    def stop(self) -> None:
+        if self._listener:
+            self._listener.stop()

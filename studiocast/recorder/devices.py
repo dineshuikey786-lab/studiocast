@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import sys
 from dataclasses import dataclass
+from typing import Optional
 
 
 @dataclass
@@ -70,3 +71,74 @@ def default_microphone() -> int | None:
         return idx if idx is not None and idx >= 0 else None
     except Exception:
         return None
+
+
+# ---------------------------------------------------------------- windows (Win32)
+@dataclass
+class WindowInfo:
+    handle: int
+    title: str
+
+
+def list_windows() -> list[WindowInfo]:
+    """Visible top-level application windows (Windows only; empty elsewhere)."""
+    if sys.platform != "win32":
+        return []
+    import ctypes
+    from ctypes import wintypes
+    user32, dwmapi = ctypes.windll.user32, ctypes.windll.dwmapi
+    own_pid = __import__("os").getpid()
+    found: list[WindowInfo] = []
+
+    @ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
+    def cb(hwnd, _):
+        if not user32.IsWindowVisible(hwnd) or user32.IsIconic(hwnd):
+            return True
+        if user32.GetWindow(hwnd, 4):  # GW_OWNER: skip owned popups / tool windows
+            return True
+        cloaked = wintypes.DWORD()
+        dwmapi.DwmGetWindowAttribute(hwnd, 14, ctypes.byref(cloaked), ctypes.sizeof(cloaked))  # DWMWA_CLOAKED
+        if cloaked.value:
+            return True
+        pid = wintypes.DWORD()
+        user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
+        if pid.value == own_pid:
+            return True
+        n = user32.GetWindowTextLengthW(hwnd)
+        if n == 0:
+            return True
+        buf = ctypes.create_unicode_buffer(n + 1)
+        user32.GetWindowTextW(hwnd, buf, n + 1)
+        title = buf.value.strip()
+        r = window_rect(int(hwnd))
+        if title and title != "Program Manager" and r and r["width"] > 100 and r["height"] > 80:
+            found.append(WindowInfo(int(hwnd), title))
+        return True
+
+    user32.EnumWindows(cb, 0)
+    return found
+
+
+def window_rect(handle: int) -> Optional[dict]:
+    """Visible bounds of a window in physical pixels (without the invisible resize border)."""
+    if sys.platform != "win32":
+        return None
+    import ctypes
+    from ctypes import wintypes
+    rect = wintypes.RECT()
+    ok = ctypes.windll.dwmapi.DwmGetWindowAttribute(wintypes.HWND(handle), 9, ctypes.byref(rect),
+                                                     ctypes.sizeof(rect)) == 0  # DWMWA_EXTENDED_FRAME_BOUNDS
+    if not ok and not ctypes.windll.user32.GetWindowRect(wintypes.HWND(handle), ctypes.byref(rect)):
+        return None
+    return {"left": rect.left, "top": rect.top, "width": rect.right - rect.left, "height": rect.bottom - rect.top}
+
+
+def focus_window(handle: int) -> None:
+    if sys.platform != "win32":
+        return
+    import ctypes
+    try:
+        ctypes.windll.user32.ShowWindow(handle, 9)  # SW_RESTORE
+        ctypes.windll.user32.SetForegroundWindow(handle)
+    except Exception:
+        pass

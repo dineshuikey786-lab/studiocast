@@ -259,3 +259,16 @@ def test_full_export(project, tmp_path):
     info = subprocess.run([ffmpeg_exe(), "-i", str(out)], capture_output=True, text=True).stderr
     assert "Audio: aac" in info and "Video: h264" in info
     assert (tmp_path / "out.srt").read_text().startswith("1\n00:00:00,000")
+
+
+def test_gif_and_mp3_export(project, tmp_path):
+    project.export.format = "gif"
+    project.export.gif_width = 320
+    project.export.gif_fps = 10
+    gif = export_project(project, tmp_path / "out.gif")
+    data = gif.read_bytes()
+    assert data[:6] in (b"GIF89a", b"GIF87a") and len(data) > 1000
+    project.export.format = "mp3"
+    mp3 = export_project(project, tmp_path / "out.mp3")
+    head = mp3.read_bytes()[:3]
+    assert head == b"ID3" or head[0] == 0xFF

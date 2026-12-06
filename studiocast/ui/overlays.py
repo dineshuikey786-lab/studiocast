@@ -189,3 +189,118 @@ class Countdown(QWidget):
         f.setBold(True)
         p.setFont(f)
         p.drawText(self.rect(), Qt.AlignmentFlag.AlignCenter, str(self.n))
+
+
+# ---------------------------------------------------------------- area selection
+def qscreen_for_monitor(mon: dict):
+    """The QScreen showing an mss monitor rect (physical pixels), matched by position."""
+    best, best_d = QGuiApplication.primaryScreen(), None
+    for s in QGuiApplication.screens():
+        g, dpr = s.geometry(), s.devicePixelRatio()
+        # Qt may report the origin in native or in scaled pixels depending on version / setup
+        d = min(abs(g.x() - mon["left"]) + abs(g.y() - mon["top"]),
+                abs(g.x() * dpr - mon["left"]) + abs(g.y() * dpr - mon["top"]))
+        d += abs(g.width() * dpr - mon["width"]) * 0.01
+        if best_d is None or d < best_d:
+            best, best_d = s, d
+    return best
+
+
+class AreaSelector(QWidget):
+    """Dims one display; drag a rectangle to choose the recording area. Enter/release = done, Esc = cancel.
+
+    Emits `selected` with an absolute rect in physical pixels (mss coordinates)."""
+    selected = Signal(dict)
+    cancelled = Signal()
+
+    def __init__(self, monitor: dict, initial: Optional[dict] = None):
+        super().__init__(None, floating_flags())
+        self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground)
+        self.setCursor(Qt.CursorShape.CrossCursor)
+        self.mon = monitor
+        screen = qscreen_for_monitor(monitor)
+        self.setGeometry(screen.geometry())
+        self.sx = monitor["width"] / max(1, screen.geometry().width())
+        self.sy = monitor["height"] / max(1, screen.geometry().height())
+        self._a: Optional[QPoint] = None
+        self._b: Optional[QPoint] = None
+        if initial:
+            self._a = QPoint(round((initial["left"] - monitor["left"]) / self.sx),
+                             round((initial["top"] - monitor["top"]) / self.sy))
+            self._b = self._a + QPoint(round(initial["width"] / self.sx), round(initial["height"] / self.sy))
+        self.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
+
+    def start(self) -> None:
+        self.show()
+        self.raise_()
+        self.activateWindow()
+        self.setFocus()
+
+    def _rect(self):
+        from PySide6.QtCore import QRect
+        if self._a is None or self._b is None:
+            return None
+        a, b = self._a, self._b
+        return QRect(min(a.x(), b.x()), min(a.y(), b.y()), abs(b.x() - a.x()), abs(b.y() - a.y()))
+
+    def result(self) -> Optional[dict]:
+        r = self._rect()
+        if r is None or r.width() < 32 or r.height() < 32:
+            return None
+        return {"left": round(self.mon["left"] + r.x() * self.sx), "top": round(self.mon["top"] + r.y() * self.sy),
+                "width": round(r.width() * self.sx), "height": round(r.height() * self.sy)}
+
+    def mousePressEvent(self, e):
+        if e.button() == Qt.MouseButton.LeftButton:
+            self._a = self._b = e.position().toPoint()
+            self.update()
+        elif e.button() == Qt.MouseButton.RightButton:
+            self._cancel()
+
+    def mouseMoveEvent(self, e):
+        if self._a is not None and e.buttons() & Qt.MouseButton.LeftButton:
+            self._b = e.position().toPoint()
+            self.update()
+
+    def mouseReleaseEvent(self, e):
+        if e.button() == Qt.MouseButton.LeftButton and self.result():
+            self._finish()
+
+    def keyPressEvent(self, e):
+        if e.key() == Qt.Key.Key_Escape:
+            self._cancel()
+        elif e.key() in (Qt.Key.Key_Return, Qt.Key.Key_Enter) and self.result():
+            self._finish()
+
+    def _finish(self):
+        r = self.result()
+        self.close()
+        self.selected.emit(r)
+
+    def _cancel(self):
+        self.close()
+        self.cancelled.emit()
+
+    def paintEvent(self, e):
+        from PySide6.QtGui import QRegion
+        p = QPainter(self)
+        r = self._rect()
+        full = QRegion(self.rect())
+        p.setClipRegion(full.subtracted(QRegion(r)) if r else full)
+        p.fillRect(self.rect(), QColor(0, 0, 0, 120))
+        p.setClipping(False)
+        if r:
+            p.fillRect(r, QColor(255, 255, 255, 1))  # keeps the hole clickable on Windows
+            p.setPen(QPen(QColor("#7c5cff"), 2))
+            p.drawRect(r)
+            res = self.result()
+            if res:
+                label = f"{res['width']} × {res['height']}"
+                p.setPen(QColor("white"))
+                p.drawText(r.x() + 6, max(16, r.y() - 6), label)
+        p.setPen(QColor("white"))
+        f = QFont()
+        f.setPointSize(13)
+        p.setFont(f)
+        p.drawText(self.rect().adjusted(0, 24, 0, 0), Qt.AlignmentFlag.AlignHCenter | Qt.AlignmentFlag.AlignTop,
+                   "Drag to select the area to record  ·  Esc to cancel")

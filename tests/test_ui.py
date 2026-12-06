@@ -77,6 +77,14 @@ def test_editor_flow(app, project):  # noqa: F811
     ed.stop()
     assert ed.playhead >= 2.0
 
+    # export panel: file type switch
+    ed.show_panel("export")
+    ex = ed.panels["export"]
+    ex.ftype.setCurrentIndex(ex.ftype.findData("gif"))
+    assert ed.project.export.format == "gif" and ex.export_btn.text() == "Export GIF"
+    assert ex.gif_w.isVisibleTo(ex)
+    ex.ftype.setCurrentIndex(ex.ftype.findData("mp4"))
+
     ed._save()
     saved = Project.load(project.folder)
     assert saved.background.color1 == "#112233" and saved.cuts[0].end == 2.0

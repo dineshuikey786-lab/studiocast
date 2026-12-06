@@ -717,10 +717,14 @@ class EditorPage(QWidget):
             return
         self.stop()
         self._save()
-        default = str(Path(self.project.folder) / f"{Path(self.project.folder).name}.mp4")
-        out, _ = QFileDialog.getSaveFileName(self, "Export video", default, "MP4 video (*.mp4)")
+        from ..editor.exporter import EXPORT_FORMATS
+        name, ext = EXPORT_FORMATS.get(self.project.export.format, EXPORT_FORMATS["mp4"])
+        default = str(Path(self.project.folder) / f"{Path(self.project.folder).name}{ext}")
+        out, _ = QFileDialog.getSaveFileName(self, "Export", default, f"{name} (*{ext})")
         if not out:
             return
+        if not out.lower().endswith(ext):
+            out += ext
         proj = copy.deepcopy(self.project)
 
         def done(path):
@@ -735,6 +739,9 @@ class EditorPage(QWidget):
 
         run_job(self, "Exporting", "Rendering video…",
                 lambda prog, cancel: export_project(proj, out, prog, cancel), done)
+
+    def export_to(self, out: str) -> None:  # used by tests / automation
+        export_project(copy.deepcopy(self.project), out)
 
     def _back(self) -> None:
         self.stop()

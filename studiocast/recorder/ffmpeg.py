@@ -64,6 +64,8 @@ class VideoWriter:
             self.proc.stdin.close()
         except Exception:
             pass
-        _, err = self.proc.communicate()
+        # not communicate(): on Python <= 3.11 it flushes the already-closed stdin and raises
+        err = self.proc.stderr.read() if self.proc.stderr else b""
+        self.proc.wait()
         if self.proc.returncode not in (0, None):
             raise RuntimeError(f"ffmpeg failed: {err.decode(errors='replace')[-1500:]}")

@@ -801,18 +801,39 @@ class ExportPanel(Panel):
         for name, w, h in EXPORT_PRESETS:
             self.preset.addItem(f"{name}  ({w}×{h})", (w, h))
         self.preset.currentIndexChanged.connect(self._preset)
+        self.ftype = self.bind(combo([("mp4", "MP4 video"), ("gif", "Animated GIF"), ("mp3", "MP3 (audio only)")]),
+                               "format", ex)
+        self.ftype.currentIndexChanged.connect(self._format_changed)
+        f.addRow("File type", self.ftype)
         f.addRow("Format", self.preset)
         f.addRow("FPS", self.bind(combo([(30, "30"), (60, "60")]), "fps", ex))
+        self.gif_fps = self.bind(combo([(10, "10"), (15, "15"), (20, "20"), (25, "25")]), "gif_fps", ex)
+        self.gif_w = self.bind(combo([(480, "480 px"), (640, "640 px"), (960, "960 px"), (1280, "1280 px")]),
+                               "gif_width", ex)
+        f.addRow("GIF FPS", self.gif_fps)
+        f.addRow("GIF width", self.gif_w)
+        self._form = f
         f.addRow("Quality", self.bind(combo([(18, "High"), (23, "Balanced"), (28, "Small file")]), "crf", ex))
         self.lay.addWidget(self.bind(QCheckBox("Burn captions into the video"), "burn_captions", ex))
         self.lay.addWidget(self.bind(QCheckBox("Also save captions as .srt"), "write_srt", ex))
         self.length = hint("")
         self.lay.addWidget(self.length)
-        btn = QPushButton("Export MP4")
-        btn.setObjectName("primary")
-        btn.clicked.connect(self.editor.export)
-        self.lay.addWidget(btn)
+        self.export_btn = QPushButton("Export MP4")
+        self.export_btn.setObjectName("primary")
+        self.export_btn.clicked.connect(self.editor.export)
+        self.lay.addWidget(self.export_btn)
         self.lay.addStretch(1)
+
+    def _format_changed(self, *_):
+        fmt = self.p.export.format if self.p else "mp4"
+        gif = fmt == "gif"
+        for w in (self.gif_fps, self.gif_w):
+            w.setVisible(gif)
+            lbl = self._form.labelForField(w)
+            if lbl:
+                lbl.setVisible(gif)
+        self.preset.setEnabled(fmt != "mp3")
+        self.export_btn.setText({"mp4": "Export MP4", "gif": "Export GIF", "mp3": "Export MP3"}.get(fmt, "Export"))
 
     def load(self):
         p = self.p
@@ -825,6 +846,7 @@ class ExportPanel(Panel):
         self.preset.blockSignals(False)
         if self.editor.timemap:
             self.length.setText(f"Final length: {fmt_time(self.editor.timemap.duration)}")
+        self._format_changed()
 
     def _trim_s(self, v):
         self.p.trim_start = min(max(0.0, v), self.p.end_time - 0.2)

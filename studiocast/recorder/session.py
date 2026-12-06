@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import json
 import queue
+import shutil
 import sys
 import threading
 import time
@@ -93,10 +94,12 @@ class CursorSampler:
 
 # ---------------------------------------------------------------- screen
 class ScreenRecorder(threading.Thread):
-    def __init__(self, monitor_index: int, path: Path, clock: RecordingClock, fps: int = 30,
+    """Captures a screen rectangle ({left, top, width, height} in physical pixels)."""
+
+    def __init__(self, rect: dict, path: Path, clock: RecordingClock, fps: int = 30,
                  max_height: int = 1440):
         super().__init__(daemon=True, name="screen")
-        self.monitor_index, self.path, self.clock, self.fps = monitor_index, path, clock, fps
+        self.rect, self.path, self.clock, self.fps = rect, path, clock, fps
         self.max_height = max_height
         self.stop_event = threading.Event()
         self.cursor: Optional[CursorSampler] = None
@@ -107,7 +110,7 @@ class ScreenRecorder(threading.Thread):
         import mss
         try:
             with mss.mss() as sct:
-                mon = sct.monitors[self.monitor_index]
+                mon = even_rect(self.rect)
                 self.cursor = CursorSampler(mon)
                 w, h = mon["width"], mon["height"]
                 if h > self.max_height:  # keep 4K screens real-time; 1440p is plenty for zooming
@@ -265,6 +268,10 @@ class AudioRecorder:
 @dataclass
 class SessionOptions:
     monitor_index: int = 1
+    # what to capture: "display" (whole monitor), "area" (region), "window", or "camera" (camera only)
+    capture: str = "display"
+    region: Optional[dict] = None       # absolute {left, top, width, height} for "area"
+    window_handle: Optional[int] = None  # HWND for "window" (Windows)
     record_screen: bool = True
     microphone: Optional[int] = None
     record_audio: bool = True
@@ -295,11 +302,17 @@ class RecordingSession:
             except Exception as e:
                 print(f"[audio] disabled: {e}")
                 self.audio = None
-        self.screen = ScreenRecorder(o.monitor_index, self.folder / "screen.mp4", self.clock, o.fps)
+        camera_only = o.capture == "camera"
+        if camera_only and self.camera is None:
+            raise RuntimeError("Camera-only recording needs a camera.")
+        monitor = None if camera_only else capture_rect(o)
+        if monitor is not None:
+            self.screen = ScreenRecorder(monitor, self.folder / "screen.mp4", self.clock, o.fps)
+        elif not camera_only:
+            raise RuntimeError("Could not find the display, area or window to record.")
         if o.record_system_audio:
             from .system_audio import SystemAudioRecorder
             self.system_audio = SystemAudioRecorder(self.folder / "system.wav", self.clock)
-        monitor = _monitor_rect(o.monitor_index)
         if monitor is not None:
             from .inputs import InputRecorder
             # on Windows the cursor sampler already tracks the mouse; elsewhere use pynput for it
@@ -311,9 +324,13 @@ class RecordingSession:
         if self.system_audio:
             self.system_audio.start()
         self.clock.start()
-        self.screen.start()
+        if self.screen:
+            self.screen.start()
         if self.camera is not None and not self.camera.begin_recording(self.folder / "camera.mp4", self.clock, o.fps):
             self.camera = None
+            if camera_only:
+                self.stop()
+                raise RuntimeError("The camera did not deliver any frames.")
 
     def pause(self) -> None:
         self.clock.pause()
@@ -353,11 +370,47 @@ class RecordingSession:
                 (self.folder / "keys.json").write_text(json.dumps(self.inputs.result()))
         if points:
             (self.folder / "cursor.json").write_text(json.dumps({"points": points, "clicks": clicks}))
-        project = Project(folder=str(self.folder), fps=self.options.fps,
-                          duration=(self.screen.frames_written / self.options.fps) if self.screen else duration)
+        if self.screen:
+            duration = self.screen.frames_written / self.options.fps
+        elif self.camera is not None and (self.folder / "camera.mp4").exists():
+            # camera-only: the camera recording doubles as the "screen" track
+            duration = self.camera.frames_written / self.options.fps
+            shutil.copyfile(self.folder / "camera.mp4", self.folder / "screen.mp4")
+        project = Project(folder=str(self.folder), fps=self.options.fps, duration=duration)
         project.export.fps = self.options.fps
+        if not self.screen:
+            project.camera.mode = "camera_only"
+            project.camera.mirror = True
         project.save()
         return project
+
+
+def even_rect(r: dict) -> dict:
+    """H.264 needs even dimensions."""
+    return {"left": int(r["left"]), "top": int(r["top"]),
+            "width": max(2, int(r["width"]) // 2 * 2), "height": max(2, int(r["height"]) // 2 * 2)}
+
+
+def capture_rect(o: SessionOptions) -> Optional[dict]:
+    """Resolve the session's capture target to an absolute screen rectangle."""
+    if o.capture == "area" and o.region:
+        return even_rect(o.region)
+    if o.capture == "window" and o.window_handle:
+        from .devices import focus_window, window_rect
+        r = window_rect(o.window_handle)
+        if r:
+            focus_window(o.window_handle)
+            mon = _monitor_rect(0)  # virtual screen: clip windows that hang off-screen
+            if mon:
+                left, top = max(r["left"], mon["left"]), max(r["top"], mon["top"])
+                right = min(r["left"] + r["width"], mon["left"] + mon["width"])
+                bottom = min(r["top"] + r["height"], mon["top"] + mon["height"])
+                r = {"left": left, "top": top, "width": right - left, "height": bottom - top}
+            if r["width"] >= 64 and r["height"] >= 64:
+                return even_rect(r)
+        return None
+    m = _monitor_rect(o.monitor_index)
+    return even_rect(m) if m else None
 
 
 def _monitor_rect(index: int) -> Optional[dict]:

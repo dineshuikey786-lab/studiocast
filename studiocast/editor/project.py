@@ -216,6 +216,9 @@ class ExportSettings:
     crf: int = 20                   # lower = better quality
     burn_captions: bool = True
     write_srt: bool = True
+    format: str = "mp4"             # mp4 | gif | mp3 (audio only)
+    gif_fps: int = 15
+    gif_width: int = 960
 
 
 @dataclass
