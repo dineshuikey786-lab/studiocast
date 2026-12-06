@@ -83,7 +83,7 @@ python run.py
 
 On GitHub, `.github/workflows/windows.yml` runs the tests on Windows and builds the portable app on every push.
 
-**AI features** (`faster-whisper` for captions/filler words and `mediapipe` for background blur) are in `requirements.txt`. If one fails to install, the rest of the app still works, and that button tells you what to install. The first time you generate captions, the speech model downloads once (about 75 MB–1.5 GB depending on the accuracy you choose). Captions use the NVIDIA GPU if CUDA is present, otherwise the CPU.
+**AI features** (`faster-whisper` for captions/filler words and `mediapipe` for background blur) are in `requirements.txt`. If one fails to install, the rest of the app still works, and that button tells you what to install. `faster-whisper` is skipped automatically on Windows on ARM and on Python 3.15+, where its dependencies have no builds yet; use 64-bit (x64) Python 3.11–3.14 if you need captions. The first time you generate captions, the speech model downloads once (about 75 MB–1.5 GB depending on the accuracy you choose). Captions use the NVIDIA GPU if CUDA is present, otherwise the CPU.
 
 `build_windows.bat` is an alternative PyInstaller build that you run on Windows.
 
