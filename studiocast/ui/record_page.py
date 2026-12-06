@@ -1,6 +1,7 @@
 """Home screen: pick display / camera / microphone, start recording, open past recordings."""
 from __future__ import annotations
 
+import sys
 from pathlib import Path
 
 from PySide6.QtCore import Qt, QTimer, Signal
@@ -49,6 +50,10 @@ class RecordPage(QWidget):
         self.fps = QComboBox()
         self.fps.addItems(["30 fps", "60 fps"])
         self.countdown = QSpinBox(suffix=" s", minimum=0, maximum=10, value=3)
+        self.system_audio = QCheckBox("Record system sound (what your computer plays)")
+        self.system_audio.setChecked(sys.platform == "win32")
+        self.keys = QCheckBox("Record keyboard shortcuts && typing activity (no text is stored)")
+        self.keys.setChecked(True)
 
         g.addWidget(QLabel("Display"), 0, 0)
         g.addWidget(self.display, 0, 1)
@@ -60,6 +65,8 @@ class RecordPage(QWidget):
         g.addWidget(self.fps, 3, 1)
         g.addWidget(QLabel("Countdown"), 4, 0)
         g.addWidget(self.countdown, 4, 1)
+        g.addWidget(self.system_audio, 5, 0, 1, 2)
+        g.addWidget(self.keys, 6, 0, 1, 2)
         g.setColumnStretch(1, 1)
         left.addWidget(card)
 
@@ -154,6 +161,8 @@ class RecordPage(QWidget):
             microphone=self.mic.currentData(),
             record_audio=self.mic_enabled.isChecked() and self.mic.currentData() is not None,
             fps=60 if self.fps.currentIndex() == 1 else 30,
+            record_system_audio=self.system_audio.isChecked(),
+            record_keys=self.keys.isChecked(),
             output_root=self.output_root,
         )
         self.record_requested.emit(opts, self.selected_camera(), self.countdown.value())
@@ -166,7 +175,8 @@ class RecordPage(QWidget):
         folders = sorted((p for p in self.output_root.iterdir() if (p / "screen.mp4").exists()),
                          key=lambda p: p.stat().st_mtime, reverse=True)
         for f in folders:
-            extras = [n for n, fn in (("camera", "camera.mp4"), ("audio", "audio.wav")) if (f / fn).exists()]
+            extras = [n for n, fn in (("camera", "camera.mp4"), ("mic", "audio.wav"), ("system sound", "system.wav"))
+                      if (f / fn).exists()]
             item = QListWidgetItem(f"{f.name}\n" + ("screen + " + " + ".join(extras) if extras else "screen"))
             item.setData(Qt.ItemDataRole.UserRole, str(f))
             self.library.addItem(item)

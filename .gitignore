@@ -5,3 +5,6 @@ build/
 dist/
 *.spec
 .pytest_cache/
+_preview_audio.wav
+camera_mask.tmp.mp4
+studiocast.zip

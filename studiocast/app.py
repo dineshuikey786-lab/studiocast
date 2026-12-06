@@ -3,6 +3,9 @@ import sys
 
 
 def main() -> int:
+    import os
+    # download speech models over plain HTTPS (works behind more firewalls than the Xet protocol)
+    os.environ.setdefault("HF_HUB_DISABLE_XET", "1")
     from .recorder.devices import enable_dpi_awareness
     enable_dpi_awareness()  # must happen before Qt creates any window
 

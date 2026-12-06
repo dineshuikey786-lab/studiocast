@@ -1,60 +1,61 @@
-"""Editor: live preview, timeline, and inspector (background, camera, zoom, text, export)."""
+"""Editor: live preview, timeline, and the inspector sidebar."""
 from __future__ import annotations
 
 import copy
 import dataclasses
+import json
 import os
 import subprocess
 import sys
-import threading
 import time
 from pathlib import Path
 from typing import Optional
 
-from PySide6.QtCore import QObject, QPointF, QRectF, Qt, QThread, QTimer, QUrl, Signal
+from PySide6.QtCore import QPointF, QRectF, Qt, QTimer, QUrl, Signal
 from PySide6.QtGui import QColor, QKeySequence, QPainter, QPen, QPixmap, QShortcut
-from PySide6.QtWidgets import (QApplication, QCheckBox, QColorDialog, QComboBox, QDoubleSpinBox, QFileDialog,
-                               QFormLayout, QGridLayout, QHBoxLayout, QLabel, QLineEdit,
-                               QListWidget, QMessageBox, QProgressDialog, QPushButton, QScrollArea,
-                               QSizePolicy, QSlider, QSplitter, QTabWidget, QVBoxLayout, QWidget)
+from PySide6.QtWidgets import (QApplication, QDoubleSpinBox, QFileDialog, QHBoxLayout, QLabel, QLineEdit,
+                               QListWidget, QMessageBox, QPushButton, QSizePolicy, QSplitter, QStackedWidget,
+                               QVBoxLayout, QWidget)
 
-from ..editor.compositor import compose_frame, screen_rect, zoom_crop
+from ..editor import ai
+from ..editor.audio import preview_audio_path, render_audio
+from ..editor.compositor import RenderContext, compose_frame, screen_rect, zoom_crop_rect, zoom_state
 from ..editor.exporter import export_project
 from ..editor.media import VideoReader
-from ..editor.project import (WALLPAPERS, CameraLayoutChange, Project, auto_zoom_from_clicks,
-                              cursor_at, load_cursor_track)
+from ..editor.project import ANNOTATION_KINDS, Annotation, CameraLayoutChange, Project
+from ..editor.timemap import TimeMap
 from .common import bgr_to_pixmap, fmt_time
-from .timeline import Timeline, insert_text, insert_zoom
+from .jobs import run_job
+from .panels import ANNO_COLORS, PANEL_FOR_KIND, PANELS
+from .timeline import Timeline, items_of, new_item
 
 try:
     from PySide6.QtMultimedia import QAudioOutput, QMediaPlayer
 except Exception:  # QtMultimedia missing -> silent playback
     QMediaPlayer = None
 
-LAYOUT_MODES = [("overlay", "Camera bubble"), ("side", "Side by side"),
-                ("camera_only", "Camera only"), ("screen_only", "Screen only")]
-EXPORT_PRESETS = [("1080p  ·  16:9", 1920, 1080), ("720p  ·  16:9", 1280, 720), ("4K  ·  16:9", 3840, 2160),
-                  ("Vertical  ·  9:16", 1080, 1920), ("Square  ·  1:1", 1080, 1080), ("Classic  ·  4:3", 1440, 1080)]
+BOX_KINDS = {"rect", "ellipse", "highlight", "blur", "pixelate", "spotlight"}
 
 
 # ====================================================================== preview
 class PreviewView(QWidget):
-    """Shows the rendered frame; reports clicks/drags in normalised frame coordinates."""
+    """Shows the rendered frame; reports mouse presses/drags in normalised frame coordinates."""
     pressed = Signal(float, float)
     dragged = Signal(float, float)
+    released = Signal()
 
     def __init__(self):
         super().__init__()
         self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Expanding)
         self.setMinimumSize(320, 200)
         self.pix: Optional[QPixmap] = None
-        self.guide: Optional[QRectF] = None  # normalised rect drawn on top (zoom area)
+        self.guides: list[tuple] = []   # ("rect", QRectF) | ("line", QPointF, QPointF), normalised
         self._down = False
 
     def target_rect(self) -> QRectF:
         if self.pix is None:
             return QRectF()
-        pw, ph = self.pix.width() / self.pix.devicePixelRatio(), self.pix.height() / self.pix.devicePixelRatio()
+        pw, ph = self.pix.width(), self.pix.height()
         return QRectF((self.width() - pw) / 2, (self.height() - ph) / 2, pw, ph)
 
     def paintEvent(self, e):
@@ -66,13 +67,20 @@ class PreviewView(QWidget):
             return
         r = self.target_rect()
         p.drawPixmap(r.toRect(), self.pix)
-        if self.guide is not None:
-            g = self.guide
-            gr = QRectF(r.x() + g.x() * r.width(), r.y() + g.y() * r.height(), g.width() * r.width(), g.height() * r.height())
-            p.setRenderHint(QPainter.RenderHint.Antialiasing)
-            p.setPen(QPen(QColor("#7c5cff"), 2, Qt.PenStyle.DashLine))
-            p.setBrush(QColor(124, 92, 255, 40))
-            p.drawRoundedRect(gr, 6, 6)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing)
+        p.setPen(QPen(QColor("#7c5cff"), 2, Qt.PenStyle.DashLine))
+        p.setBrush(QColor(124, 92, 255, 30))
+        for g in self.guides:
+            if g[0] == "rect":
+                q = g[1]
+                p.drawRoundedRect(QRectF(r.x() + q.x() * r.width(), r.y() + q.y() * r.height(),
+                                         q.width() * r.width(), q.height() * r.height()), 5, 5)
+            elif g[0] == "line":
+                a, b = g[1], g[2]
+                pa = QPointF(r.x() + a.x() * r.width(), r.y() + a.y() * r.height())
+                pb = QPointF(r.x() + b.x() * r.width(), r.y() + b.y() * r.height())
+                p.drawLine(pa, pb)
+                p.drawEllipse(pa, 5, 5)
 
     def _norm(self, pos: QPointF):
         r = self.target_rect()
@@ -93,21 +101,9 @@ class PreviewView(QWidget):
                 self.dragged.emit(min(max(n[0], 0), 1), min(max(n[1], 0), 1))
 
     def mouseReleaseEvent(self, e):
-        self._down = False
-
-
-# ====================================================================== helpers
-def _slider(lo: int, hi: int, val: int) -> QSlider:
-    s = QSlider(Qt.Orientation.Horizontal)
-    s.setRange(lo, hi)
-    s.setValue(val)
-    return s
-
-
-def _section(text: str) -> QLabel:
-    lab = QLabel(text)
-    lab.setObjectName("section")
-    return lab
+        if self._down:
+            self._down = False
+            self.released.emit()
 
 
 def _hint(text: str) -> QLabel:
@@ -115,517 +111,6 @@ def _hint(text: str) -> QLabel:
     lab.setObjectName("subtitle")
     lab.setWordWrap(True)
     return lab
-
-
-class Panel(QScrollArea):
-    def __init__(self, editor: "EditorPage"):
-        super().__init__()
-        self.editor = editor
-        self.setWidgetResizable(True)
-        inner = QWidget()
-        self.lay = QVBoxLayout(inner)
-        self.lay.setContentsMargins(14, 10, 14, 14)
-        self.lay.setSpacing(8)
-        self.setWidget(inner)
-        self._loading = False
-
-    @property
-    def p(self) -> Project:
-        return self.editor.project
-
-    def changed(self):
-        if not self._loading:
-            self.editor.on_changed()
-
-    def refresh(self):
-        self._loading = True
-        try:
-            self.load()
-        finally:
-            self._loading = False
-
-    def load(self):
-        pass
-
-
-# ====================================================================== background
-class BackgroundPanel(Panel):
-    def __init__(self, editor):
-        super().__init__(editor)
-        self.lay.addWidget(_section("Wallpaper"))
-        grid = QGridLayout()
-        grid.setSpacing(6)
-        for i, (name, (kind, colors)) in enumerate(WALLPAPERS.items()):
-            b = QPushButton()
-            b.setFixedHeight(46)
-            b.setToolTip(name)
-            if kind == "gradient":
-                css = f"qlineargradient(x1:0,y1:0,x2:1,y2:1, stop:0 {colors[0]}, stop:1 {colors[1]})"
-            else:
-                css = colors[0]
-            b.setStyleSheet(f"background:{css}; border:2px solid #2c2c35; border-radius:8px;")
-            b.clicked.connect(lambda _=False, k=kind, c=colors: self._preset(k, c))
-            grid.addWidget(b, i // 4, i % 4)
-        self.lay.addLayout(grid)
-
-        row = QHBoxLayout()
-        self.c1 = QPushButton("Color 1")
-        self.c2 = QPushButton("Color 2")
-        self.c1.clicked.connect(lambda: self._pick("color1"))
-        self.c2.clicked.connect(lambda: self._pick("color2"))
-        img = QPushButton("Image…")
-        img.clicked.connect(self._image)
-        row.addWidget(self.c1)
-        row.addWidget(self.c2)
-        row.addWidget(img)
-        self.lay.addLayout(row)
-        self.kind = QComboBox()
-        self.kind.addItems(["solid", "gradient", "image"])
-        self.kind.currentTextChanged.connect(self._set_kind)
-        f = QFormLayout()
-        f.addRow("Type", self.kind)
-        self.lay.addLayout(f)
-
-        self.lay.addWidget(_section("Frame"))
-        f = QFormLayout()
-        self.padding = _slider(0, 25, 8)
-        self.radius = _slider(0, 60, 18)
-        self.shadow = QCheckBox("Drop shadow")
-        self.cursor = QCheckBox("Highlight cursor")
-        self.padding.valueChanged.connect(lambda v: self._set("padding", v / 100))
-        self.radius.valueChanged.connect(lambda v: self._set("corner_radius", v))
-        self.shadow.toggled.connect(lambda v: self._set("shadow", v))
-        self.cursor.toggled.connect(self._set_cursor)
-        f.addRow("Padding", self.padding)
-        f.addRow("Corners", self.radius)
-        self.lay.addLayout(f)
-        self.lay.addWidget(self.shadow)
-        self.lay.addWidget(self.cursor)
-        self.lay.addStretch(1)
-
-    def load(self):
-        bg = self.p.background
-        self.kind.setCurrentText(bg.kind)
-        self.padding.setValue(int(round(bg.padding * 100)))
-        self.radius.setValue(bg.corner_radius)
-        self.shadow.setChecked(bg.shadow)
-        self.cursor.setChecked(self.p.show_cursor_highlight)
-        self.c1.setStyleSheet(f"border-left: 14px solid {bg.color1};")
-        self.c2.setStyleSheet(f"border-left: 14px solid {bg.color2};")
-
-    def _set(self, attr, value):
-        if self._loading:
-            return
-        setattr(self.p.background, attr, value)
-        self.changed()
-
-    def _set_cursor(self, v):
-        if not self._loading:
-            self.p.show_cursor_highlight = v
-            self.changed()
-
-    def _set_kind(self, kind):
-        if self._loading:
-            return
-        if kind == "image" and not self.p.background.image_path:
-            self._image()
-            return
-        self._set("kind", kind)
-
-    def _preset(self, kind, colors):
-        bg = self.p.background
-        bg.kind = kind
-        bg.color1 = colors[0]
-        bg.color2 = colors[1] if len(colors) > 1 else colors[0]
-        self.refresh()
-        self.changed()
-
-    def _pick(self, attr):
-        c = QColorDialog.getColor(QColor(getattr(self.p.background, attr)), self, "Pick color")
-        if c.isValid():
-            setattr(self.p.background, attr, c.name())
-            if self.p.background.kind == "image":
-                self.p.background.kind = "gradient"
-            self.refresh()
-            self.changed()
-
-    def _image(self):
-        path, _ = QFileDialog.getOpenFileName(self, "Choose wallpaper", "", "Images (*.png *.jpg *.jpeg *.webp *.bmp)")
-        if path:
-            self.p.background.image_path = path
-            self.p.background.kind = "image"
-            self.changed()
-        self.refresh()
-
-
-# ====================================================================== camera
-class CameraPanel(Panel):
-    def __init__(self, editor):
-        super().__init__(editor)
-        self.no_cam = _hint("This recording has no camera track.")
-        self.lay.addWidget(self.no_cam)
-        self.visible = QCheckBox("Show camera")
-        self.visible.toggled.connect(lambda v: self._set("visible", v))
-        self.lay.addWidget(self.visible)
-
-        self.lay.addWidget(_section("Layout"))
-        self.mode = QComboBox()
-        for key, label in LAYOUT_MODES:
-            self.mode.addItem(label, key)
-        self.mode.currentIndexChanged.connect(lambda _: self._set("mode", self.mode.currentData()))
-        self.lay.addWidget(self.mode)
-
-        self.lay.addWidget(_section("Bubble position"))
-        grid = QGridLayout()
-        self.pos_btns = {}
-        for i, pos in enumerate(["top-left", "top-right", "bottom-left", "bottom-right"]):
-            b = QPushButton(pos.replace("-", " ").title())
-            b.setCheckable(True)
-            b.clicked.connect(lambda _=False, p=pos: self._set_pos(p))
-            grid.addWidget(b, i // 2, i % 2)
-            self.pos_btns[pos] = b
-        self.lay.addLayout(grid)
-
-        f = QFormLayout()
-        self.size = _slider(10, 45, 22)
-        self.size.valueChanged.connect(lambda v: self._set("size", v / 100))
-        self.shape = QComboBox()
-        self.shape.addItems(["circle", "rounded", "square"])
-        self.shape.currentTextChanged.connect(lambda v: self._set("shape", v))
-        f.addRow("Size", self.size)
-        f.addRow("Shape", self.shape)
-        self.lay.addLayout(f)
-        self.mirror = QCheckBox("Mirror camera")
-        self.mirror.toggled.connect(lambda v: self._set("mirror", v))
-        self.border = QCheckBox("White border")
-        self.border.toggled.connect(lambda v: self._set("border", v))
-        self.lay.addWidget(self.mirror)
-        self.lay.addWidget(self.border)
-
-        self.lay.addWidget(_section("Layout switches"))
-        self.lay.addWidget(_hint("Change the layout part-way through, e.g. start full-camera for the intro, "
-                                 "then switch to the bubble."))
-        row = QHBoxLayout()
-        self.switch_mode = QComboBox()
-        for key, label in LAYOUT_MODES:
-            self.switch_mode.addItem(label, key)
-        add = QPushButton("Add at playhead")
-        add.clicked.connect(self._add_switch)
-        row.addWidget(self.switch_mode, 1)
-        row.addWidget(add)
-        self.lay.addLayout(row)
-        self.switches = QListWidget()
-        self.switches.setMaximumHeight(130)
-        self.switches.currentRowChanged.connect(self._switch_selected)
-        self.lay.addWidget(self.switches)
-        rm = QPushButton("Remove selected switch")
-        rm.setObjectName("danger")
-        rm.clicked.connect(self._remove_switch)
-        self.lay.addWidget(rm)
-        self.lay.addStretch(1)
-
-    def load(self):
-        c = self.p.camera
-        self.no_cam.setVisible(not self.p.has_camera)
-        self.visible.setChecked(c.visible)
-        self.mode.setCurrentIndex(max(0, self.mode.findData(c.mode)))
-        for pos, b in self.pos_btns.items():
-            b.setChecked(pos == c.position)
-        self.size.setValue(int(round(c.size * 100)))
-        self.shape.setCurrentText(c.shape)
-        self.mirror.setChecked(c.mirror)
-        self.border.setChecked(c.border)
-        self.switches.clear()
-        names = dict(LAYOUT_MODES)
-        for ch in self.p.layout_changes:
-            self.switches.addItem(f"{fmt_time(ch.start)}  →  {names.get(ch.mode, ch.mode)}")
-        if self.editor.sel_kind == "layout":
-            self.switches.setCurrentRow(self.editor.sel_index)
-
-    def _set(self, attr, v):
-        if self._loading:
-            return
-        setattr(self.p.camera, attr, v)
-        self.changed()
-
-    def _set_pos(self, pos):
-        self.p.camera.position = pos
-        if self.p.camera.mode != "overlay":
-            self.p.camera.mode = "overlay"
-        self.refresh()
-        self.changed()
-
-    def _add_switch(self):
-        self.p.layout_changes.append(CameraLayoutChange(self.editor.playhead, self.switch_mode.currentData()))
-        self.p.layout_changes.sort(key=lambda c: c.start)
-        self.changed()
-        self.refresh()
-
-    def _switch_selected(self, row):
-        if not self._loading and row >= 0:
-            self.editor.timeline.select("layout", row)
-
-    def _remove_switch(self):
-        row = self.switches.currentRow()
-        if 0 <= row < len(self.p.layout_changes):
-            del self.p.layout_changes[row]
-            self.editor.timeline.select("", -1)
-            self.changed()
-            self.refresh()
-
-
-# ====================================================================== zoom
-class ZoomPanel(Panel):
-    def __init__(self, editor):
-        super().__init__(editor)
-        add = QPushButton("+  Add zoom at playhead")
-        add.setObjectName("primary")
-        add.clicked.connect(lambda: self.editor.add_item("zoom", self.editor.playhead))
-        auto = QPushButton("✨  Auto-zoom on clicks")
-        auto.clicked.connect(self._auto)
-        self.lay.addWidget(add)
-        self.lay.addWidget(auto)
-        self.lay.addWidget(_hint("Double-click the Zoom row in the timeline to add one there. "
-                                 "With a zoom selected, click or drag on the preview to choose what to zoom into."))
-        self.box = QWidget()
-        f = QFormLayout(self.box)
-        f.setContentsMargins(0, 8, 0, 0)
-        self.scale = _slider(110, 400, 200)
-        self.scale_lab = QLabel("2.0x")
-        srow = QHBoxLayout()
-        srow.addWidget(self.scale, 1)
-        srow.addWidget(self.scale_lab)
-        self.scale.valueChanged.connect(self._scale)
-        self.follow = QCheckBox("Follow cursor")
-        self.follow.toggled.connect(lambda v: self._set("follow_cursor", v))
-        self.start = QDoubleSpinBox(decimals=2, singleStep=0.1, suffix=" s", maximum=1e6)
-        self.end = QDoubleSpinBox(decimals=2, singleStep=0.1, suffix=" s", maximum=1e6)
-        self.start.valueChanged.connect(lambda v: self._set("start", v))
-        self.end.valueChanged.connect(lambda v: self._set("end", v))
-        f.addRow(_section("Selected zoom"))
-        f.addRow("Zoom", srow)
-        f.addRow("", self.follow)
-        f.addRow("Start", self.start)
-        f.addRow("End", self.end)
-        rm = QPushButton("Delete zoom")
-        rm.setObjectName("danger")
-        rm.clicked.connect(self.editor.delete_selected)
-        f.addRow(rm)
-        self.lay.addWidget(self.box)
-        self.lay.addStretch(1)
-
-    def _sel(self):
-        e = self.editor
-        if e.sel_kind == "zoom" and 0 <= e.sel_index < len(self.p.zooms):
-            return self.p.zooms[e.sel_index]
-        return None
-
-    def load(self):
-        z = self._sel()
-        self.box.setVisible(z is not None)
-        if z:
-            self.scale.setValue(int(z.scale * 100))
-            self.scale_lab.setText(f"{z.scale:.1f}x")
-            self.follow.setChecked(z.follow_cursor)
-            self.follow.setEnabled(self.editor.cursor_track != [])
-            self.start.setValue(z.start)
-            self.end.setValue(z.end)
-
-    def _scale(self, v):
-        self.scale_lab.setText(f"{v / 100:.1f}x")
-        self._set("scale", v / 100)
-
-    def _set(self, attr, v):
-        z = self._sel()
-        if self._loading or z is None:
-            return
-        setattr(z, attr, v)
-        self.changed()
-
-    def _auto(self):
-        segs = auto_zoom_from_clicks(self.p)
-        if not segs:
-            QMessageBox.information(self, "Auto-zoom", "No mouse clicks were recorded for this video "
-                                    "(click tracking works on Windows).")
-            return
-        self.p.zooms = segs
-        self.changed()
-        self.editor.timeline.update()
-
-
-# ====================================================================== text
-class TextPanel(Panel):
-    def __init__(self, editor):
-        super().__init__(editor)
-        add = QPushButton("+  Add text at playhead")
-        add.setObjectName("primary")
-        add.clicked.connect(lambda: self.editor.add_item("text", self.editor.playhead))
-        self.lay.addWidget(add)
-        self.lay.addWidget(_hint("With a text selected, click or drag on the preview to move it."))
-        self.box = QWidget()
-        f = QFormLayout(self.box)
-        f.setContentsMargins(0, 8, 0, 0)
-        self.text = QLineEdit()
-        self.text.textChanged.connect(lambda v: self._set("text", v))
-        self.size = _slider(16, 160, 48)
-        self.size.valueChanged.connect(lambda v: self._set("size", v))
-        self.color = QPushButton("Text color")
-        self.color.clicked.connect(self._color)
-        self.bg = QCheckBox("Dark pill behind text")
-        self.bg.toggled.connect(lambda v: self._set("background", v))
-        self.start = QDoubleSpinBox(decimals=2, singleStep=0.1, suffix=" s", maximum=1e6)
-        self.end = QDoubleSpinBox(decimals=2, singleStep=0.1, suffix=" s", maximum=1e6)
-        self.start.valueChanged.connect(lambda v: self._set("start", v))
-        self.end.valueChanged.connect(lambda v: self._set("end", v))
-        f.addRow(_section("Selected text"))
-        f.addRow("Text", self.text)
-        f.addRow("Size", self.size)
-        f.addRow("", self.color)
-        f.addRow("", self.bg)
-        f.addRow("Start", self.start)
-        f.addRow("End", self.end)
-        rm = QPushButton("Delete text")
-        rm.setObjectName("danger")
-        rm.clicked.connect(self.editor.delete_selected)
-        f.addRow(rm)
-        self.lay.addWidget(self.box)
-        self.lay.addStretch(1)
-
-    def _sel(self):
-        e = self.editor
-        if e.sel_kind == "text" and 0 <= e.sel_index < len(self.p.texts):
-            return self.p.texts[e.sel_index]
-        return None
-
-    def load(self):
-        t = self._sel()
-        self.box.setVisible(t is not None)
-        if t:
-            if self.text.text() != t.text:
-                self.text.setText(t.text)
-            self.size.setValue(t.size)
-            self.color.setStyleSheet(f"border-left: 14px solid {t.color};")
-            self.bg.setChecked(t.background)
-            self.start.setValue(t.start)
-            self.end.setValue(t.end)
-
-    def _set(self, attr, v):
-        t = self._sel()
-        if self._loading or t is None:
-            return
-        setattr(t, attr, v)
-        self.changed()
-        if attr == "text":
-            self.editor.timeline.update()
-
-    def _color(self):
-        t = self._sel()
-        if t is None:
-            return
-        c = QColorDialog.getColor(QColor(t.color), self, "Text color")
-        if c.isValid():
-            t.color = c.name()
-            self.refresh()
-            self.changed()
-
-
-# ====================================================================== export
-class ExportWorker(QObject):
-    progress = Signal(float)
-    done = Signal(str)
-    failed = Signal(str)
-
-    def __init__(self, project: Project, out: str):
-        super().__init__()
-        self.project, self.out = project, out
-        self.cancel = threading.Event()
-
-    def run(self):
-        try:
-            export_project(self.project, self.out, self.progress.emit, self.cancel)
-            self.done.emit(self.out)
-        except InterruptedError:
-            self.failed.emit("")
-        except Exception as e:
-            self.failed.emit(str(e))
-
-
-class ExportPanel(Panel):
-    def __init__(self, editor):
-        super().__init__(editor)
-        self.lay.addWidget(_section("Trim"))
-        f = QFormLayout()
-        self.trim_s = QDoubleSpinBox(decimals=2, singleStep=0.1, suffix=" s", maximum=1e6)
-        self.trim_e = QDoubleSpinBox(decimals=2, singleStep=0.1, suffix=" s", maximum=1e6)
-        self.trim_s.valueChanged.connect(self._trim_s)
-        self.trim_e.valueChanged.connect(self._trim_e)
-        bs = QPushButton("⇤ Playhead")
-        be = QPushButton("Playhead ⇥")
-        bs.clicked.connect(lambda: self.trim_s.setValue(self.editor.playhead))
-        be.clicked.connect(lambda: self.trim_e.setValue(self.editor.playhead))
-        r1, r2 = QHBoxLayout(), QHBoxLayout()
-        r1.addWidget(self.trim_s, 1)
-        r1.addWidget(bs)
-        r2.addWidget(self.trim_e, 1)
-        r2.addWidget(be)
-        f.addRow("Start", r1)
-        f.addRow("End", r2)
-        self.lay.addLayout(f)
-
-        self.lay.addWidget(_section("Output"))
-        f = QFormLayout()
-        self.preset = QComboBox()
-        for name, w, h in EXPORT_PRESETS:
-            self.preset.addItem(f"{name}  ({w}×{h})", (w, h))
-        self.preset.currentIndexChanged.connect(self._preset)
-        self.fps = QComboBox()
-        self.fps.addItems(["30", "60"])
-        self.fps.currentTextChanged.connect(lambda v: self._set_export("fps", int(v)))
-        self.quality = QComboBox()
-        for name, crf in (("High", 18), ("Balanced", 23), ("Small file", 28)):
-            self.quality.addItem(name, crf)
-        self.quality.currentIndexChanged.connect(lambda _: self._set_export("crf", self.quality.currentData()))
-        f.addRow("Format", self.preset)
-        f.addRow("FPS", self.fps)
-        f.addRow("Quality", self.quality)
-        self.lay.addLayout(f)
-        btn = QPushButton("Export MP4")
-        btn.setObjectName("primary")
-        btn.clicked.connect(self.editor.export)
-        self.lay.addSpacing(8)
-        self.lay.addWidget(btn)
-        self.lay.addStretch(1)
-
-    def load(self):
-        p = self.p
-        self.trim_s.setValue(p.trim_start)
-        self.trim_e.setValue(p.end_time)
-        idx = self.preset.findData((p.export.width, p.export.height))
-        self.preset.setCurrentIndex(max(0, idx))
-        self.fps.setCurrentText(str(p.export.fps))
-        self.quality.setCurrentIndex(max(0, self.quality.findData(p.export.crf)))
-
-    def _trim_s(self, v):
-        if not self._loading:
-            self.p.trim_start = min(max(0.0, v), self.p.end_time - 0.2)
-            self.changed()
-
-    def _trim_e(self, v):
-        if not self._loading:
-            self.p.trim_end = None if v >= self.p.duration else max(v, self.p.trim_start + 0.2)
-            self.changed()
-
-    def _preset(self, _):
-        if self._loading:
-            return
-        w, h = self.preset.currentData()
-        self.p.export.width, self.p.export.height = w, h
-        self.changed()
-
-    def _set_export(self, attr, v):
-        if not self._loading:
-            setattr(self.p.export, attr, v)
-            self.changed()
 
 
 # ====================================================================== editor page
@@ -637,7 +122,9 @@ class EditorPage(QWidget):
         self.project: Optional[Project] = None
         self.screen: Optional[VideoReader] = None
         self.camera: Optional[VideoReader] = None
-        self.cursor_track: list = []
+        self.mask: Optional[VideoReader] = None
+        self.ctx: Optional[RenderContext] = None
+        self.timemap: Optional[TimeMap] = None
         self.playhead = 0.0
         self.sel_kind, self.sel_index = "", -1
         self._undo: list[Project] = []
@@ -645,8 +132,11 @@ class EditorPage(QWidget):
         self._committed: Optional[Project] = None
         self._pending = False
         self._playing = False
-        self._play_t0 = 0.0
-        self._play_wall = 0.0
+        self._last_wall = 0.0
+        self._render_wh = (1, 1)
+        self._press = None
+        self._audio_preview_sig: Optional[str] = None
+        self._audio_source = ""
 
         root = QVBoxLayout(self)
         root.setContentsMargins(12, 10, 12, 10)
@@ -672,24 +162,32 @@ class EditorPage(QWidget):
         top.addWidget(export)
         root.addLayout(top)
 
-        # preview + inspector
+        # preview + inspector (nav list + panel stack)
         split = QSplitter(Qt.Orientation.Horizontal)
         self.preview = PreviewView()
-        self.preview.pressed.connect(self._preview_point)
-        self.preview.dragged.connect(self._preview_point)
+        self.preview.pressed.connect(self._preview_press)
+        self.preview.dragged.connect(self._preview_drag)
+        self.preview.released.connect(lambda: setattr(self, "_press", None))
         split.addWidget(self.preview)
-        self.tabs = QTabWidget()
-        self.panels = {
-            "background": BackgroundPanel(self), "camera": CameraPanel(self), "zoom": ZoomPanel(self),
-            "text": TextPanel(self), "export": ExportPanel(self)}
-        for key, label in (("background", "Background"), ("camera", "Camera"), ("zoom", "Zoom"),
-                           ("text", "Text"), ("export", "Export")):
-            self.tabs.addTab(self.panels[key], label)
-        self.tabs.currentChanged.connect(lambda _: self.render())
-        self.tabs.setMinimumWidth(370)
-        split.addWidget(self.tabs)
+        inspector = QWidget()
+        il = QHBoxLayout(inspector)
+        il.setContentsMargins(0, 0, 0, 0)
+        il.setSpacing(0)
+        self.nav = QListWidget()
+        self.nav.setFixedWidth(150)
+        self.stack = QStackedWidget()
+        self.panels = {}
+        for key, label, cls in PANELS:
+            self.panels[key] = cls(self)
+            self.stack.addWidget(self.panels[key])
+            self.nav.addItem(label)
+        self.nav.currentRowChanged.connect(self._nav_changed)
+        il.addWidget(self.nav)
+        il.addWidget(self.stack, 1)
+        inspector.setMinimumWidth(500)
+        split.addWidget(inspector)
         split.setStretchFactor(0, 1)
-        split.setSizes([900, 370])
+        split.setSizes([860, 520])
         root.addWidget(split, 1)
 
         # transport
@@ -702,7 +200,7 @@ class EditorPage(QWidget):
         tr.addWidget(self.play_btn)
         tr.addWidget(self.time_lab)
         tr.addStretch(1)
-        tr.addWidget(_hint("Space: play/pause · Del: delete selected · Ctrl+Z / Ctrl+Y: undo/redo"))
+        tr.addWidget(_hint("Space play · Del delete · Ctrl+Z/Y undo/redo · Ctrl+wheel zoom timeline"))
         root.addLayout(tr)
 
         self.timeline = Timeline()
@@ -712,7 +210,6 @@ class EditorPage(QWidget):
         self.timeline.add_requested.connect(self.add_item)
         root.addWidget(self.timeline)
 
-        # audio playback + timers
         self.player = None
         if QMediaPlayer is not None:
             try:
@@ -721,7 +218,7 @@ class EditorPage(QWidget):
                 self.player.setAudioOutput(self.audio_out)
             except Exception:
                 self.player = None
-        self.play_timer = QTimer(self, interval=33, timeout=self._tick)
+        self.play_timer = QTimer(self, interval=16, timeout=self._tick)
         self.idle_timer = QTimer(self, singleShot=True, interval=700, timeout=self._commit)
         self.save_timer = QTimer(self, singleShot=True, interval=1000, timeout=self._save)
 
@@ -732,6 +229,7 @@ class EditorPage(QWidget):
             sc = QShortcut(QKeySequence(seq), self)
             sc.setContext(Qt.ShortcutContext.WidgetWithChildrenShortcut)
             sc.activated.connect(fn)
+        self.nav.setCurrentRow(0)
 
     # ------------------------------------------------------------ loading
     def load(self, folder: str) -> None:
@@ -742,32 +240,44 @@ class EditorPage(QWidget):
         if self.project.duration <= 0:
             self.project.duration = self.screen.duration
         self.camera = VideoReader(self.project.camera_file) if self.project.has_camera else None
-        self.cursor_track = load_cursor_track(self.project)
+        self._open_mask()
+        self.ctx = RenderContext(self.project)
+        self.timemap = TimeMap(self.project)
         self.title.setText(Path(folder).name)
-        if self.player is not None:
-            if self.project.has_audio:
-                self.player.setSource(QUrl.fromLocalFile(str(self.project.audio_file)))
-            else:
-                self.player.setSource(QUrl())
+        self._audio_preview_sig = None
+        self._set_audio_source(self._raw_audio())
         self._undo.clear()
         self._redo.clear()
         self._committed = copy.deepcopy(self.project)
         self.sel_kind, self.sel_index = "", -1
         self.timeline.set_project(self.project)
+        self.timeline.set_markers([c[0] for c in self.ctx.clicks], ai.typing_sections(self.ctx.typing))
         self.seek(self.project.trim_start)
         self._refresh_panels()
         self._update_undo_buttons()
 
+    def _open_mask(self):
+        if self.mask:
+            self.mask.close()
+        self.mask = VideoReader(self.project.camera_mask_file) if self.project.camera_mask_file.exists() else None
+
     def _close_media(self):
-        for r in (self.screen, self.camera):
+        for r in (self.screen, self.camera, self.mask):
             if r:
                 r.close()
-        self.screen = self.camera = None
+        self.screen = self.camera = self.mask = None
 
     def _fps(self) -> float:
         return self.project.fps if self.project else 30.0
 
     # ------------------------------------------------------------ rendering
+    def _editing_geometry(self) -> bool:
+        """Show the plain (un-zoomed, un-tilted) screen so the user can place things precisely."""
+        if self._playing:
+            return False
+        key = PANELS[self.nav.currentRow()][0] if self.nav.currentRow() >= 0 else ""
+        return (self.sel_kind == "zoom" and key == "zoom") or (self.sel_kind == "anno" and key == "annotate")
+
     def render(self) -> None:
         if not self.project or not self.screen:
             return
@@ -776,40 +286,100 @@ class EditorPage(QWidget):
         if s is None:
             return
         c = self.camera.frame_at(t) if (self.camera and self.project.camera.visible) else None
+        m = self.mask.frame_at(t) if (self.mask and c is not None and self.project.camera.bg_effect != "none") else None
         ex = self.project.export
         avail_w = max(160, self.preview.width() - 16)
         avail_h = max(90, self.preview.height() - 16)
         scale = min(avail_w / ex.width, avail_h / ex.height, 1280 / max(ex.width, ex.height))
         w, h = max(2, int(ex.width * scale)) // 2 * 2, max(2, int(ex.height * scale)) // 2 * 2
-
-        # editing a zoom: show the whole screen plus a guide box instead of the zoomed result
-        project = self.project
-        guide = None
-        zoom = self._selected_zoom()
-        if zoom is not None and self.tabs.currentWidget() is self.panels["zoom"] and not self._playing:
-            project = dataclasses.replace(self.project, zooms=[])
-            mode = self.project.camera_mode_at(t) if c is not None else "screen_only"
-            if mode != "camera_only":
-                sx, sy, sw, sh = screen_rect(self.project, mode, s.shape[1], s.shape[0], w, h)
-                _, (zx, zy, zw, zh) = zoom_crop(s, zoom.scale, *self._zoom_focus(zoom, t))
-                guide = QRectF((sx + zx * sw) / w, (sy + zy * sh) / h, zw * sw / w, zh * sh / h)
-
-        frame = compose_frame(project, s, c, t, w, h, self.cursor_track)
+        self._render_wh = (w, h)
+        plain = self._editing_geometry()
+        frame = compose_frame(self.project, s, c, t, w, h, self.ctx, cam_mask=m, plain=plain)
         self.preview.pix = bgr_to_pixmap(frame)
-        self.preview.guide = guide
+        self.preview.guides = self._guides(s.shape[1], s.shape[0], w, h, t) if plain else []
         self.preview.update()
-        self.time_lab.setText(f"{fmt_time(t)} / {fmt_time(self.project.duration)}")
+        tm = self.timemap
+        self.time_lab.setText(f"{fmt_time(tm.src_to_out(t))} / {fmt_time(tm.duration)}" if tm else fmt_time(t))
 
-    def _zoom_focus(self, z, t):
-        if z.follow_cursor and self.cursor_track:
-            pos = cursor_at(self.cursor_track, min(max(t, z.start), z.end))
-            if pos:
-                return pos
-        return z.cx, z.cy
+    def _screen_box(self, sw, sh, w, h):
+        mode = self.project.camera_mode_at(self.playhead) if self.camera else "screen_only"
+        if mode == "camera_only":
+            mode = "screen_only"
+        return screen_rect(self.project, mode, sw, sh, w, h)
+
+    def _guides(self, sw, sh, w, h, t) -> list:
+        sx, sy, bw, bh = self._screen_box(sw, sh, w, h)
+
+        def to_view(u, v):
+            return QPointF((sx + u * bw) / w, (sy + v * bh) / h)
+
+        z = self.selected_item("zoom")
+        if z is not None:
+            _, cx, cy, _ = zoom_state(dataclasses.replace(self.project, zooms=[dataclasses.replace(
+                z, start=-1e9, end=1e9)]), min(max(t, z.start), z.end), self.ctx)
+            _, (zx, zy, zw, zh) = zoom_crop_rect(z.scale, cx, cy)
+            a, b = to_view(zx, zy), to_view(zx + zw, zy + zh)
+            return [("rect", QRectF(a, b))]
+        a = self.selected_item("anno")
+        if a is not None:
+            if a.kind in BOX_KINDS:
+                return [("rect", QRectF(to_view(min(a.x0, a.x1), min(a.y0, a.y1)),
+                                        to_view(max(a.x0, a.x1), max(a.y0, a.y1))))]
+            return [("line", to_view(a.x0, a.y0), to_view(a.x1, a.y1))]
+        return []
 
     def resizeEvent(self, e):
         super().resizeEvent(e)
         QTimer.singleShot(0, self.render)
+
+    # ------------------------------------------------------------ preview mouse
+    def _to_screen(self, x: float, y: float) -> tuple[float, float]:
+        w, h = self._render_wh
+        sx, sy, bw, bh = self._screen_box(self.screen.width, self.screen.height, w, h)
+        return min(max((x * w - sx) / bw, 0.0), 1.0), min(max((y * h - sy) / bh, 0.0), 1.0)
+
+    def _preview_press(self, x: float, y: float) -> None:
+        if not self.project:
+            return
+        t = self.selected_item("text")
+        if t is not None:
+            t.x, t.y = round(x, 4), round(y, 4)
+            self.on_changed()
+            return
+        u, v = self._to_screen(x, y)
+        z = self.selected_item("zoom")
+        if z is not None and self._editing_geometry():
+            z.cx, z.cy, z.follow_cursor = round(u, 4), round(v, 4), False
+            self.on_changed()
+            return
+        a = self.selected_item("anno")
+        if a is not None and self._editing_geometry():
+            x0, x1 = sorted((a.x0, a.x1))
+            y0, y1 = sorted((a.y0, a.y1))
+            inside = a.kind in BOX_KINDS and x0 <= u <= x1 and y0 <= v <= y1
+            near = a.kind not in BOX_KINDS and min(abs(u - a.x1) + abs(v - a.y1), abs(u - a.x0) + abs(v - a.y0)) < 0.04
+            mode = "move" if (inside or near) else "draw"
+            self._press = (mode, u, v, (a.x0, a.y0, a.x1, a.y1))
+
+    def _preview_drag(self, x: float, y: float) -> None:
+        if not self.project:
+            return
+        if self.selected_item("text") is not None or (self.selected_item("zoom") is not None and self._editing_geometry()):
+            self._preview_press(x, y)
+            return
+        a = self.selected_item("anno")
+        if a is None or self._press is None:
+            return
+        mode, pu, pv, orig = self._press
+        u, v = self._to_screen(x, y)
+        if mode == "move":
+            du, dv = u - pu, v - pv
+            a.x0, a.y0, a.x1, a.y1 = orig[0] + du, orig[1] + dv, orig[2] + du, orig[3] + dv
+        else:
+            if abs(u - pu) + abs(v - pv) < 0.01:
+                return
+            a.x0, a.y0, a.x1, a.y1 = round(pu, 4), round(pv, 4), round(u, 4), round(v, 4)
+        self.on_changed()
 
     # ------------------------------------------------------------ playback
     def seek(self, t: float) -> None:
@@ -818,29 +388,25 @@ class EditorPage(QWidget):
         self.playhead = min(max(t, 0.0), self.project.duration)
         self.timeline.set_playhead(self.playhead)
         if self._playing:
-            self._play_t0, self._play_wall = self.playhead, time.perf_counter()
-            if self.player is not None and self.project.has_audio:
-                self.player.setPosition(int(self.playhead * 1000))
+            self._sync_audio(force=True)
         self.render()
 
     def toggle_play(self) -> None:
-        if self._playing:
-            self.stop()
-        else:
-            self.play()
+        self.stop() if self._playing else self.play()
 
     def play(self) -> None:
-        if not self.project:
+        if not self.project or not self.timemap or not self.timemap.pieces:
             return
         if self.playhead >= self.project.end_time - 0.05 or self.playhead < self.project.trim_start:
             self.playhead = self.project.trim_start
+        nk = self.timemap.next_kept(self.playhead)
+        self.playhead = nk if nk is not None else self.project.trim_start
         self._playing = True
-        self._play_t0, self._play_wall = self.playhead, time.perf_counter()
-        if self.player is not None and self.project.has_audio:
-            self.player.setPosition(int(self.playhead * 1000))
+        self._last_wall = time.perf_counter()
+        if self.player is not None and self._audio_source:
+            self._sync_audio(force=True)
             self.player.play()
         self.play_btn.setText("❚❚")
-        self.play_timer.setInterval(int(1000 / self._fps()))
         self.play_timer.start()
 
     def stop(self) -> None:
@@ -853,75 +419,231 @@ class EditorPage(QWidget):
         self.play_btn.setText("▶")
         self.render()
 
+    def _sync_audio(self, force: bool = False) -> None:
+        if self.player is None or not self._audio_source:
+            return
+        piece = self.timemap.piece_at(self.playhead) if self.timemap else None
+        rate = piece.speed if piece else 1.0
+        if abs(self.player.playbackRate() - rate) > 1e-3:
+            self.player.setPlaybackRate(rate)
+        pos = self.player.position() / 1000
+        if force or abs(pos - self.playhead) > 0.15:
+            self.player.setPosition(int(self.playhead * 1000))
+
     def _tick(self) -> None:
-        t = self._play_t0 + (time.perf_counter() - self._play_wall)
-        if t >= self.project.end_time:
-            self.playhead = self.project.end_time
+        now = time.perf_counter()
+        dt, self._last_wall = now - self._last_wall, now
+        tm = self.timemap
+        piece = tm.piece_at(self.playhead)
+        t = self.playhead + dt * (piece.speed if piece else 1.0)
+        nk = tm.next_kept(t)
+        if nk is None or t >= self.project.end_time:
+            self.playhead = min(t, self.project.end_time)
             self.timeline.set_playhead(self.playhead)
             self.stop()
             return
-        self.playhead = t
-        self.timeline.set_playhead(t)
+        jumped = nk > t + 1e-6
+        self.playhead = nk
+        self.timeline.set_playhead(nk)
+        self._sync_audio(force=jumped)
         self.render()
 
+    # ------------------------------------------------------------ audio preview
+    def _raw_audio(self) -> str:
+        p = self.project
+        if p.has_audio:
+            return str(p.audio_file)
+        if p.has_system_audio:
+            return str(p.system_audio_file)
+        return ""
+
+    def _set_audio_source(self, path: str) -> None:
+        self._audio_source = path
+        if self.player is not None:
+            self.player.setSource(QUrl.fromLocalFile(path) if path else QUrl())
+
+    def _audio_sig(self) -> str:
+        return json.dumps(dataclasses.asdict(self.project.audio), sort_keys=True)
+
+    def audio_preview_status(self) -> str:
+        if not self.project or not (self.project.has_audio or self.project.has_system_audio):
+            return "This recording has no audio."
+        if self._audio_preview_sig == self._audio_sig():
+            return "▶ Preview is playing the processed audio."
+        if self._audio_preview_sig is not None:
+            return "Settings changed: preview is playing the original audio. Click above to update."
+        return "Preview plays the original microphone; the export always uses these settings."
+
+    def build_audio_preview(self) -> None:
+        if not self.project or not self._raw_audio():
+            return
+        self.stop()
+        proj = copy.deepcopy(self.project)
+        out = preview_audio_path(self.project)
+        sig = self._audio_sig()
+        self._set_audio_source("")   # release the file before overwriting it
+
+        def done(_):
+            self._audio_preview_sig = sig
+            self._set_audio_source(str(out))
+            self._refresh_panels()
+
+        run_job(self, "Audio", "Processing audio…",
+                lambda prog, cancel: render_audio(proj, out, apply_edits=False), done,
+                lambda msg: (self._set_audio_source(self._raw_audio()),
+                             msg and QMessageBox.critical(self, "Audio processing failed", msg)))
+
+    # ------------------------------------------------------------ AI jobs
+    def generate_captions(self) -> None:
+        if not self.project:
+            return
+        if not self.project.has_audio:
+            QMessageBox.information(self, "Captions", "This recording has no microphone audio.")
+            return
+        if not _has_whisper(self):
+            return
+        cs = self.project.caption_style
+        proj = self.project
+
+        def done(tr):
+            self.project.captions = ai.make_captions(tr)
+            self.select("", -1)
+            self.on_changed()
+            self.show_panel("captions")
+
+        run_job(self, "Captions", f"Recognising speech ({cs.model} model)…\nThe model downloads on first use.",
+                lambda prog, cancel: ai.transcribe(proj, cs.model, cs.language, prog, cancel), done)
+
+    def remove_fillers(self) -> None:
+        if not self.project or not self.project.has_audio:
+            return
+        tr = ai.load_transcript(self.project)
+
+        def apply(tr):
+            fillers = ai.detect_fillers(tr)
+            self.project.cuts = [c for c in self.project.cuts if c.reason != "filler"] + fillers
+            self.on_changed()
+            QMessageBox.information(self, "Smart Cut", f"Removed {len(fillers)} filler word(s)."
+                                    if fillers else "No filler words found.")
+
+        if tr is not None:
+            apply(tr)
+            return
+        if not _has_whisper(self):
+            return
+        cs = self.project.caption_style
+        proj = self.project
+        run_job(self, "Smart Cut", "Listening for filler words…",
+                lambda prog, cancel: ai.transcribe(proj, cs.model, cs.language, prog, cancel), apply)
+
+    def remove_pauses(self) -> None:
+        if not self.project or not self.project.has_audio:
+            QMessageBox.information(self, "Smart Cut", "This recording has no microphone audio.")
+            return
+        panel = self.panels["smartcut"]
+        min_pause, keep = panel.min_pause.value(), panel.keep_activity.isChecked()
+        proj = self.project
+
+        def done(pauses):
+            self.project.cuts = [c for c in self.project.cuts if c.reason != "pause"] + pauses
+            self.on_changed()
+            QMessageBox.information(self, "Smart Cut", f"Removed {len(pauses)} pause(s), "
+                                    f"{sum(p.end - p.start for p in pauses):.1f} s in total.")
+
+        run_job(self, "Smart Cut", "Finding pauses…",
+                lambda prog, cancel: ai.detect_pauses(proj, min_pause, keep_activity=keep), done)
+
+    def process_background(self) -> None:
+        if not self.project or not self.project.has_camera:
+            return
+        from ..editor.segmentation import process_camera_background, segmentation_available
+        ok, msg = segmentation_available()
+        if not ok:
+            QMessageBox.warning(self, "Background", msg)
+            return
+        proj = self.project
+        if self.mask:
+            self.mask.close()
+            self.mask = None
+
+        def done(_):
+            self._open_mask()
+            if self.project.camera.bg_effect == "none":
+                self.project.camera.bg_effect = "blur"
+            self.on_changed()
+
+        run_job(self, "Background", "Finding you in the webcam video…",
+                lambda prog, cancel: process_camera_background(proj, prog, cancel), done)
+
     # ------------------------------------------------------------ selection / editing
-    def _selected_zoom(self):
-        if self.sel_kind == "zoom" and self.project and 0 <= self.sel_index < len(self.project.zooms):
-            return self.project.zooms[self.sel_index]
+    def selected_item(self, kind: str):
+        if self.sel_kind == kind and self.project:
+            items = items_of(self.project, kind)
+            if 0 <= self.sel_index < len(items):
+                return items[self.sel_index]
         return None
+
+    def select(self, kind: str, index: int) -> None:
+        self.timeline.select(kind, index)   # emits selected -> _on_select
 
     def _on_select(self, kind: str, index: int) -> None:
         self.sel_kind, self.sel_index = kind, index
-        tab = {"zoom": "zoom", "text": "text", "layout": "camera"}.get(kind)
-        if tab:
-            self.tabs.setCurrentWidget(self.panels[tab])
+        if kind in PANEL_FOR_KIND:
+            self.show_panel(PANEL_FOR_KIND[kind])
         self._refresh_panels()
+        self.render()
+
+    def show_panel(self, key: str) -> None:
+        idx = [k for k, _, _ in PANELS].index(key)
+        if self.nav.currentRow() != idx:
+            self.nav.setCurrentRow(idx)
+
+    def _nav_changed(self, row: int) -> None:
+        self.stack.setCurrentIndex(row)
         self.render()
 
     def add_item(self, kind: str, t: float) -> None:
         if not self.project:
             return
-        if kind == "zoom":
-            idx = insert_zoom(self.project, t)
-        elif kind == "text":
-            idx = insert_text(self.project, t)
-        else:
+        if kind == "layout":
             mode = self.panels["camera"].switch_mode.currentData()
             self.project.layout_changes.append(CameraLayoutChange(t, mode))
             self.project.layout_changes.sort(key=lambda c: c.start)
             idx = next(i for i, c in enumerate(self.project.layout_changes) if c.start == t)
+        elif kind == "anno":
+            return self.add_annotation("arrow", t)
+        else:
+            idx = new_item(self.project, kind, t)
         self.on_changed()
-        self.timeline.select(kind, idx)
+        self.select(kind, idx)
+
+    def add_annotation(self, kind: str, t: Optional[float] = None) -> None:
+        if not self.project:
+            return
+        t = self.playhead if t is None else t
+        a = Annotation(start=t, end=min(self.project.duration, t + 3.0), kind=kind)
+        a.color = ANNO_COLORS.get(kind, a.color)
+        pos = self.ctx.cursor(t) if self.ctx else None
+        if kind in ("arrow", "callout") and pos:
+            a.x0, a.y0 = pos
+            a.x1 = min(0.95, max(0.05, pos[0] + (0.15 if pos[0] < 0.6 else -0.15)))
+            a.y1 = min(0.95, max(0.05, pos[1] - 0.15 if pos[1] > 0.3 else pos[1] + 0.15))
+        elif kind in BOX_KINDS:
+            cx, cy = pos if pos else (0.5, 0.5)
+            a.x0, a.y0, a.x1, a.y1 = cx - 0.12, cy - 0.08, cx + 0.12, cy + 0.08
+        assert kind in ANNOTATION_KINDS
+        self.project.annotations.append(a)
+        self.on_changed()
+        self.select("anno", len(self.project.annotations) - 1)
 
     def delete_selected(self) -> None:
         if not self.project or not self.sel_kind:
             return
-        items = {"zoom": self.project.zooms, "text": self.project.texts,
-                 "layout": self.project.layout_changes}[self.sel_kind]
+        items = items_of(self.project, self.sel_kind)
         if 0 <= self.sel_index < len(items):
             del items[self.sel_index]
-        self.timeline.select("", -1)
+        self.select("", -1)
         self.on_changed()
-
-    def _preview_point(self, x: float, y: float) -> None:
-        if not self.project:
-            return
-        if self.sel_kind == "text" and 0 <= self.sel_index < len(self.project.texts):
-            ov = self.project.texts[self.sel_index]
-            ov.x, ov.y = round(x, 4), round(y, 4)
-            self.on_changed()
-            return
-        z = self._selected_zoom()
-        if z is not None and self.screen:
-            ex = self.project.export
-            s = self.screen
-            mode = self.project.camera_mode_at(self.playhead) if self.camera else "screen_only"
-            sx, sy, sw, sh = screen_rect(self.project, mode, s.width, s.height, ex.width, ex.height)
-            u = (x * ex.width - sx) / sw
-            v = (y * ex.height - sy) / sh
-            z.cx, z.cy = round(min(max(u, 0), 1), 4), round(min(max(v, 0), 1), 4)
-            z.follow_cursor = False
-            self.on_changed()
 
     def on_changed(self) -> None:
         """Called after any edit: re-render, autosave, and record an undo step."""
@@ -931,6 +653,7 @@ class EditorPage(QWidget):
             self._undo.append(self._committed)
             self._redo.clear()
             self._pending = True
+        self.timemap = TimeMap(self.project)
         self.idle_timer.start()
         self.save_timer.start()
         self.timeline.update()
@@ -949,7 +672,8 @@ class EditorPage(QWidget):
                 setattr(self.project, f.name, copy.deepcopy(getattr(state, f.name)))
         self._committed = copy.deepcopy(self.project)
         self._pending = False
-        self.timeline.select("", -1)
+        self.timemap = TimeMap(self.project)
+        self.select("", -1)
         self.save_timer.start()
         self._refresh_panels()
         self.timeline.update()
@@ -997,38 +721,20 @@ class EditorPage(QWidget):
         out, _ = QFileDialog.getSaveFileName(self, "Export video", default, "MP4 video (*.mp4)")
         if not out:
             return
-        dlg = QProgressDialog("Rendering video…", "Cancel", 0, 1000, self)
-        dlg.setWindowTitle("Exporting")
-        dlg.setWindowModality(Qt.WindowModality.WindowModal)
-        dlg.setMinimumDuration(0)
-        dlg.setValue(0)
-        thread = QThread(self)
-        worker = ExportWorker(copy.deepcopy(self.project), out)
-        worker.moveToThread(thread)
-        thread.started.connect(worker.run)
-        worker.progress.connect(lambda f: dlg.setValue(int(f * 1000)))
-        dlg.canceled.connect(worker.cancel.set)
+        proj = copy.deepcopy(self.project)
 
-        def finish(msg: str, ok: bool):
-            dlg.reset()
-            thread.quit()
-            thread.wait()
-            if ok:
-                box = QMessageBox(self)
-                box.setWindowTitle("Export complete")
-                box.setText(f"Saved to:\n{msg}")
-                show = box.addButton("Show in folder", QMessageBox.ButtonRole.ActionRole)
-                box.addButton(QMessageBox.StandardButton.Ok)
-                box.exec()
-                if box.clickedButton() is show:
-                    _reveal(msg)
-            elif msg:
-                QMessageBox.critical(self, "Export failed", msg)
+        def done(path):
+            box = QMessageBox(self)
+            box.setWindowTitle("Export complete")
+            box.setText(f"Saved to:\n{path}")
+            show = box.addButton("Show in folder", QMessageBox.ButtonRole.ActionRole)
+            box.addButton(QMessageBox.StandardButton.Ok)
+            box.exec()
+            if box.clickedButton() is show:
+                _reveal(str(path))
 
-        worker.done.connect(lambda p: finish(p, True))
-        worker.failed.connect(lambda m: finish(m, False))
-        self._export_refs = (thread, worker)  # keep alive
-        thread.start()
+        run_job(self, "Exporting", "Rendering video…",
+                lambda prog, cancel: export_project(proj, out, prog, cancel), done)
 
     def _back(self) -> None:
         self.stop()
@@ -1039,6 +745,16 @@ class EditorPage(QWidget):
         self.stop()
         self._save()
         self._close_media()
+
+
+def _has_whisper(parent) -> bool:
+    try:
+        import faster_whisper  # noqa: F401
+        return True
+    except Exception:
+        QMessageBox.warning(parent, "Speech recognition not installed",
+                            "Install it with:\n\npip install faster-whisper")
+        return False
 
 
 def _reveal(path: str) -> None:

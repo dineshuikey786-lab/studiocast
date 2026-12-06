@@ -269,6 +269,8 @@ class SessionOptions:
     microphone: Optional[int] = None
     record_audio: bool = True
     fps: int = 30
+    record_system_audio: bool = False
+    record_keys: bool = True
     output_root: Path = Path.home() / "Videos" / "StudioCast"
 
 
@@ -282,6 +284,8 @@ class RecordingSession:
         self.folder.mkdir(parents=True, exist_ok=True)
         self.screen: Optional[ScreenRecorder] = None
         self.audio: Optional[AudioRecorder] = None
+        self.system_audio = None
+        self.inputs = None
 
     def start(self) -> None:
         o = self.options
@@ -292,8 +296,20 @@ class RecordingSession:
                 print(f"[audio] disabled: {e}")
                 self.audio = None
         self.screen = ScreenRecorder(o.monitor_index, self.folder / "screen.mp4", self.clock, o.fps)
+        if o.record_system_audio:
+            from .system_audio import SystemAudioRecorder
+            self.system_audio = SystemAudioRecorder(self.folder / "system.wav", self.clock)
+        monitor = _monitor_rect(o.monitor_index)
+        if monitor is not None:
+            from .inputs import InputRecorder
+            # on Windows the cursor sampler already tracks the mouse; elsewhere use pynput for it
+            self.inputs = InputRecorder(self.clock, monitor, record_keys=o.record_keys,
+                                        record_mouse=sys.platform != "win32")
+            self.inputs.start()
         if self.audio:
             self.audio.start()
+        if self.system_audio:
+            self.system_audio.start()
         self.clock.start()
         self.screen.start()
         if self.camera is not None and not self.camera.begin_recording(self.folder / "camera.mp4", self.clock, o.fps):
@@ -321,11 +337,33 @@ class RecordingSession:
             self.camera.end_recording()
         if self.audio:
             self.audio.stop()
-        if self.screen and self.screen.cursor and self.screen.cursor.points:
-            (self.folder / "cursor.json").write_text(json.dumps(
-                {"points": self.screen.cursor.points, "clicks": self.screen.cursor.clicks}))
+        if self.system_audio:
+            self.system_audio.stop_event.set()
+            self.system_audio.join(timeout=3)
+            if self.system_audio.error or self.system_audio.written == 0:
+                (self.folder / "system.wav").unlink(missing_ok=True)
+        points, clicks = [], []
+        if self.screen and self.screen.cursor:
+            points, clicks = self.screen.cursor.points, self.screen.cursor.clicks
+        if self.inputs:
+            self.inputs.stop()
+            if not points:
+                points, clicks = self.inputs.points, self.inputs.clicks
+            if self.options.record_keys:
+                (self.folder / "keys.json").write_text(json.dumps(self.inputs.result()))
+        if points:
+            (self.folder / "cursor.json").write_text(json.dumps({"points": points, "clicks": clicks}))
         project = Project(folder=str(self.folder), fps=self.options.fps,
                           duration=(self.screen.frames_written / self.options.fps) if self.screen else duration)
         project.export.fps = self.options.fps
         project.save()
         return project
+
+
+def _monitor_rect(index: int) -> Optional[dict]:
+    try:
+        import mss
+        with mss.mss() as sct:
+            return dict(sct.monitors[index])
+    except Exception:
+        return None

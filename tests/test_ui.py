@@ -3,7 +3,7 @@ import os
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
-import pytest
+import pytest  # noqa: E402
 
 pytest.importorskip("PySide6.QtWidgets")
 from PySide6.QtWidgets import QApplication  # noqa: E402
@@ -21,31 +21,63 @@ def app():
 def test_editor_flow(app, project):  # noqa: F811
     from studiocast.ui.editor_page import EditorPage
     ed = EditorPage()
-    ed.resize(1200, 800)
+    ed.resize(1400, 860)
     ed.show()
     ed.load(project.folder)
     app.processEvents()
     assert ed.preview.pix is not None
 
+    # every panel renders/refreshes without errors
+    for key in ed.panels:
+        ed.show_panel(key)
+        app.processEvents()
+
     ed.panels["background"]._preset("solid", ("#112233",))
     ed.add_item("zoom", 0.5)
-    ed.add_item("text", 0.2)
-    ed.tabs.setCurrentWidget(ed.panels["zoom"])
-    ed.timeline.select("zoom", 0)
-    ed._preview_point(0.2, 0.2)
-    assert ed.preview.guide is not None
-    assert ed.project.zooms[0].cx < 0.5
+    ed.show_panel("zoom")
+    ed.select("zoom", 0)
+    ed._preview_press(0.2, 0.2)
+    assert ed.preview.guides and ed.project.zooms[0].cx < 0.5
 
+    # annotation: add, drag-draw on the preview
+    ed.add_annotation("rect", 0.2)
+    assert ed.sel_kind == "anno"
+    ed._preview_press(0.3, 0.3)
+    ed._preview_drag(0.6, 0.6)
+    a = ed.project.annotations[0]
+    assert a.x1 > a.x0 and a.y1 > a.y0
+
+    # auto zoom (click + typing from the fixture), typing speed-up, pauses
+    ed.panels["zoom"]._auto()
+    assert any(z.reason for z in ed.project.zooms)
+    ed.panels["smartcut"]._typing()
+    assert ed.project.speeds and ed.timemap.duration < 3.0
+
+    # undo / redo
     ed._commit()
+    n = len(ed.project.annotations)
+    ed.select("anno", 0)
     ed.delete_selected()
-    assert ed.project.zooms == []
     ed._commit()
     ed.undo()
-    assert len(ed.project.zooms) == 1
+    assert len(ed.project.annotations) == n
     ed.redo()
-    assert ed.project.zooms == []
+    assert len(ed.project.annotations) == n - 1
+
+    # playback skips cuts
+    from studiocast.editor.project import Range
+    ed.project.cuts = [Range(0.2, 2.0)]
+    ed.on_changed()
+    ed.seek(0.0)
+    ed.play()
+    import time
+    t0 = time.time()
+    while time.time() - t0 < 0.4:
+        app.processEvents()
+    ed.stop()
+    assert ed.playhead >= 2.0
 
     ed._save()
     saved = Project.load(project.folder)
-    assert saved.background.color1 == "#112233" and len(saved.texts) == 1
+    assert saved.background.color1 == "#112233" and saved.cuts[0].end == 2.0
     ed.shutdown()

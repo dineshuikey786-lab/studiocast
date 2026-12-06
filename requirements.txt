@@ -4,5 +4,10 @@ opencv-python>=4.9
 mss>=9.0
 sounddevice>=0.4.6
 soundfile>=0.12
+soundcard>=0.4.4
+pynput>=1.7.6
 imageio-ffmpeg>=0.4.9
 Pillow>=10.0
+# AI features (optional: the app runs without them and explains what to install)
+faster-whisper>=1.0      # speech recognition: subtitles + filler-word Smart Cut (99 languages)
+mediapipe>=0.10.14       # webcam background blur / replace
